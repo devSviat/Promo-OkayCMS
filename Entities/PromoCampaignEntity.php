@@ -126,4 +126,15 @@ class PromoCampaignEntity extends Entity
         return parent::find($filter);
     }
 
+    /**
+     * Те саме, що cart_active, на заданий unix-час: кошик звіряє всі кампанії перерахунку з одним
+     * моментом. FROM_UNIXTIME, як і NOW(), дає час у часовому поясі з'єднання.
+     */
+    protected function filter__cart_active_at($timestamp): void
+    {
+        $this->select
+            ->where('(sp.has_date_range = 0 OR (sp.has_date_range = 1 AND sp.date_start <= FROM_UNIXTIME(:sv_promo_cart_now) AND sp.date_end >= FROM_UNIXTIME(:sv_promo_cart_now)))')
+            ->bindValue('sv_promo_cart_now', (int) $timestamp);
+    }
+
 }

@@ -111,4 +111,34 @@ class CartDiscountPipelineTest extends PromoTestCase
         self::assertNull($pipeline->availablePurchaseDiscount((object) ['name' => 'C', 'promo_type' => 'fixed', 'discount_fixed' => 300], 100.0));
         self::assertNull($pipeline->availablePurchaseDiscount((object) ['name' => 'D', 'promo_type' => 'gift'], 100.0));
     }
+
+    /**
+     * Резервна знижка на одній позиції, коли ядро вже зібрало sviat_promo з іншої в підсумок
+     * кошика (stdClass, Purchase::collectAppliedTotalDiscount). Раніше це падало TypeError.
+     */
+    public function testFallbackBesideCoreAppliedPromo(): void
+    {
+        $promo = $this->buildPromo(['discount_percent' => 20]);
+        $eligibility = $this->createStub(PromotionEligibility::class);
+        $eligibility->method('lineIsBonusGift')->willReturn(false);
+        $eligibility->method('pickBestDiscountCampaignForPurchase')->willReturn($promo);
+        $pipeline = new CartDiscountPipeline(
+            $this->mockEntityFactory([CurrenciesEntity::class => $this->mockCurrenciesEntity(2)]),
+            $eligibility,
+            $this->createStub(DiscountsHelper::class)
+        );
+
+        $applied = $this->buildPurchase(['price' => 80, 'undiscounted_price' => 100, 'discounts' => [$this->buildDiscount('sviat_promo', 100, 80)]]);
+        $fallback = $this->buildPurchase(['product_id' => 2, 'variant_id' => 2]);
+        $cart = $this->createStub(Cart::class);
+        $cart->purchases = [$applied, $fallback];
+        $cart->total_purchases_discounts = ['sviat_promo' => (object) (array) $this->buildDiscount('sviat_promo', 100, 80)];
+
+        $m = self::accessible(new \ReflectionMethod($pipeline, 'applyPercentAndFixedFallback'));
+        $m->invoke($pipeline, $cart, [$promo]);
+        self::accessible(new \ReflectionMethod($pipeline, 'rebuildSviatPromoTotals'))->invoke($pipeline, $cart);
+
+        self::assertSame(80.0, (float) $fallback->price);
+        self::assertSame(40.0, (float) $cart->total_purchases_discounts['sviat_promo']->absoluteDiscount);
+    }
 }

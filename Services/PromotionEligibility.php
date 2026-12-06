@@ -58,15 +58,114 @@ class PromotionEligibility
     /** Захист від рекурсії: префетч сам смикає getList, який знову кличе префетч. */
     private $prefetching = false;
 
+    /** Мінімальна сума кампаній — від кошика без знижок ({@see withMinOrderFromBaseSubtotal}). */
+    private $minOrderFromBaseSubtotal = false;
+
     /**
      * Понад стільки рядків таблицю скопів цілком не читаємо. Реально їх
      * одиниці — це запобіжник, а не робочий режим.
      */
     private const int MAX_PREFETCHED_SCOPE_ROWS = 5000;
 
-    public function __construct(EntityFactory $entityFactory)
+    private const string PRICED_CART_META = 'sviat_promo_priced_cart';
+
+    /** @var \Closure(): int */
+    private $clock;
+
+    /** @var array<int, object>|null кампанії поточного перерахунку кошика, null — ще не читалися */
+    private $cartCampaigns = null;
+
+    /** @var int|null момент поточного перерахунку кошика, null — ще не взято */
+    private $cartNow = null;
+
+    /** Скільки {@see keepingCartCampaigns} зараз виконується. */
+    private $cartCampaignsKept = 0;
+
+    /** @param (\Closure(): int)|null $clock unix-час; null — time() */
+    public function __construct(EntityFactory $entityFactory, ?\Closure $clock = null)
     {
         $this->entityFactory = $entityFactory;
+        $this->clock = $clock ?? static fn(): int => time();
+    }
+
+    /** Кампанії й поточний момент прочитаються заново. */
+    private function refreshCartCampaigns(): void
+    {
+        $this->cartCampaigns = null;
+        $this->cartNow = null;
+    }
+
+    /**
+     * Початок Cart::get чи Cart::updateTotals: свіжий знімок, тож довгий CLI-процес не працює на застарілому.
+     * Усередині {@see keepingCartCampaigns} знімок лишається.
+     */
+    public function beginCartRecalculation(): void
+    {
+        if ($this->cartCampaignsKept === 0) {
+            $this->refreshCartCampaigns();
+        }
+    }
+
+    /**
+     * Виконує $step на поточному знімку, включно з вкладеними Cart::updateTotals. Cart::get додає
+     * подарунки й безкоштовні одиниці 3=2 за знімком і перераховує кошик: на новому знімку контракт
+     * уже не бачив би 3=2, і знижка набору лягла б поруч із безкоштовною одиницею.
+     *
+     * @template T
+     * @param \Closure(): T $step
+     * @return T
+     */
+    public function keepingCartCampaigns(\Closure $step)
+    {
+        $this->cartCampaigns();
+        $this->cartCampaignsKept++;
+        try {
+            return $step();
+        } finally {
+            $this->cartCampaignsKept--;
+        }
+    }
+
+    /**
+     * Видимі активні кампанії кошика за пріоритетом — одна вибірка на перерахунок, на один момент
+     * ({@see cartNow}) і в SQL, і в PHP. Їх читають attach Promo, контракт CartRewards і резервний
+     * крок: прочитані кожен своїм запитом, вони розійшлися б, коли акція починається, закінчується
+     * чи зберігається посеред перерахунку, і знижка набору лягла б під акцію.
+     *
+     * Новий знімок — на кожному Cart::get і на кожному перерахунку поза ним ({@see beginCartRecalculation}).
+     *
+     * @return array<int, object>
+     */
+    public function cartCampaigns(): array
+    {
+        if ($this->cartCampaigns === null) {
+            /** @var PromoCampaignEntity $campaigns */
+            $campaigns = $this->entityFactory->get(PromoCampaignEntity::class);
+            $this->cartCampaigns = (array) $campaigns->noLimit()->find([
+                'cart_active_at' => $this->cartNow(),
+                'cart_promos' => 1,
+            ]);
+        }
+
+        return $this->cartCampaigns;
+    }
+
+    /** Момент поточного перерахунку кошика: з ним звіряють дати і {@see cartCampaigns}, і кошик. */
+    public function cartNow(): int
+    {
+        return $this->cartNow ??= ($this->clock)();
+    }
+
+    /** Кампанія зі знімка кошика; null — неактивна в цьому перерахунку. */
+    public function cartCampaign(int $campaignId): ?object
+    {
+        foreach ($this->cartCampaigns() as $campaign) {
+            if ((int) ($campaign->id ?? 0) === $campaignId) {
+                return $campaign;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -344,24 +443,154 @@ class PromotionEligibility
     }
 
     /**
-     * Поточна вартість кошика: після знижок, якщо вони вже розраховані;
-     * інакше — без знижок. Не вважати незаповнені meta / price нульовим
-     * замовленням, бо так виникає хибне «не вистачає 100 грн».
+     * Поточна вартість кошика: після знижок Promo, якщо вони розраховані для цього самого
+     * вмісту кошика; інакше — без знижок. Не вважати незаповнені meta / price нульовим
+     * замовленням, бо так виникає хибне «не вистачає 100 грн». Знижки позицій інших модулів
+     * мінімальну суму акцій не зменшують (рішення власника 05.12.2026), як і купон.
      */
     public function getCartSubtotal(Cart $cart): float
     {
+        if ($this->minOrderFromBaseSubtotal || !$this->discountedTotalsAreCurrent($cart)) {
+            return $this->getCartBaseSubtotal($cart);
+        }
         $sum = 0.0;
+        foreach ($cart->purchases as $purchase) {
+            if (!$this->lineIsBonusGift($purchase)) {
+                $sum += max(0.0, (float) $purchase->meta->total_price + self::foreignLineDiscount($purchase));
+            }
+        }
+        return $sum;
+    }
+
+    /** Знижки позиції з чужими знаками (не sviat_promo), на всю кількість. */
+    private static function foreignLineDiscount(Purchase $purchase): float
+    {
+        $discount = 0.0;
+        foreach ((array) $purchase->discounts as $applied) {
+            if (is_object($applied) && ($applied->sign ?? '') !== 'sviat_promo') {
+                $discount += (float) ($applied->absoluteDiscount ?? 0) * max(0, (int) $purchase->amount);
+            }
+        }
+
+        return $discount;
+    }
+
+    /**
+     * Виконує $check так, ніби знижок у кошику ще немає: мінімальну суму кампаній рахує від суми
+     * без знижок. Вона не менша за суму, яку побачить будь-який прохід кошика, тож що не пройшло
+     * поріг тут, не пройде його ні в attach, ні в резервному кроці, хоч би скільки разів кошик
+     * перераховувався в запиті.
+     *
+     * Режим — прапорець спільного сервісу: finally повертає попередній стан і після винятку.
+     * $check не має запускати перерахунок кошика: attach і резервний крок Promo тоді рахували б
+     * поріг від суми без знижок і дали б інші ціни.
+     *
+     * @template T
+     * @param \Closure(): T $check
+     * @return T
+     */
+    public function withMinOrderFromBaseSubtotal(\Closure $check)
+    {
+        $previous = $this->minOrderFromBaseSubtotal;
+        $this->minOrderFromBaseSubtotal = true;
+        try {
+            return $check();
+        } finally {
+            $this->minOrderFromBaseSubtotal = $previous;
+        }
+    }
+
+    /**
+     * Товари кошика, яким хоч одна кампанія може дати відсоткову, фіксовану чи кількісну знижку
+     * позиції. Правило відбору те саме, що в attach і резервному кроці
+     * ({@see pickBestDiscountCampaignForPurchase}), але без зупинки на кампанії, що не діє на цю
+     * ціну (фіксована, більша за ціну): там, де поріг рахується від суми після знижок, вона може
+     * не пройти, і Promo візьме наступну. Тому з {@see withMinOrderFromBaseSubtotal} результат
+     * покриває кожну кампанію, яку Promo застосує в будь-якому проході.
+     *
+     * @return array<int, true> id товарів
+     */
+    public function productIdsWithLineDiscount(Cart $cart): array
+    {
+        $promos = $this->cartCampaigns();
+        $productIds = [];
+        if ($promos === []) {
+            return $productIds;
+        }
         foreach ($cart->purchases as $purchase) {
             if ($this->lineIsBonusGift($purchase)) {
                 continue;
             }
-            if (isset($purchase->meta->total_price)) {
-                $sum += max(0.0, (float) $purchase->meta->total_price);
-            } else {
-                $sum += $this->purchaseBaseLineTotal($purchase);
+            $remaining = $promos;
+            while (($promo = $this->pickBestDiscountCampaignForPurchase($purchase, $cart, $remaining)) !== null) {
+                if (!$this->fixedAbovePrice($promo, $purchase)) {
+                    $productIds[(int) $purchase->product_id] = true;
+                    break;
+                }
+                $remaining = array_filter($remaining, static fn(object $candidate): bool => (int) $candidate->id !== (int) $promo->id);
             }
         }
-        return $sum;
+
+        return $productIds;
+    }
+
+    /** Фіксована знижка, більша за ціну позиції: Promo її не дає (availablePurchaseDiscount). */
+    private function fixedAbovePrice(object $promo, Purchase $purchase): bool
+    {
+        return $this->normalizePromoType($promo->promo_type ?? '') === PromoCampaignEntity::TYPE_FIXED
+            && (float) $purchase->undiscounted_price < (float) ($promo->discount_fixed ?? 0);
+    }
+
+    /**
+     * Запам'ятовує, для якого вмісту кошика пораховано meta->total_price позицій.
+     * Викликати щоразу, коли знижки позицій щойно перераховано.
+     */
+    public function rememberPricedCart(Cart $cart): void
+    {
+        $contents = $this->cartContents($cart);
+        foreach ($cart->purchases as $purchase) {
+            $purchase->meta->{self::PRICED_CART_META} = $contents;
+        }
+    }
+
+    /**
+     * Чи meta->total_price усіх позицій пораховано для теперішнього вмісту кошика.
+     * Cart::updateItem / addItem / deleteItem у тому самому запиті міняють вміст, а суми
+     * лишаються від попереднього проходу до Purchase::applyDiscounts. Знижка позиції може
+     * залежати від інших (поріг акції за кількістю, покриття набору), тож тоді всі суми
+     * беремо без знижок — як новий запит у першому проході.
+     */
+    private function discountedTotalsAreCurrent(Cart $cart): bool
+    {
+        $contents = null;
+        foreach ($cart->purchases as $purchase) {
+            if ($this->lineIsBonusGift($purchase)) {
+                continue;
+            }
+            if (!isset($purchase->meta->total_price)) {
+                return false;
+            }
+            $pricedFor = $purchase->meta->{self::PRICED_CART_META} ?? null;
+            if ($pricedFor !== null && $pricedFor !== ($contents ??= $this->cartContents($cart))) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** Варіанти й кількості позицій, без подарунків: їх додає й рахує сам Promo. */
+    private function cartContents(Cart $cart): string
+    {
+        $contents = [];
+        foreach ($cart->purchases as $purchase) {
+            if (!$this->lineIsBonusGift($purchase)) {
+                $contents[] = (int) $purchase->variant_id . ':' . (int) $purchase->amount;
+            }
+        }
+        sort($contents);
+
+        return implode(',', $contents);
     }
 
     public function lineIsBonusGift(Purchase $purchase): bool
@@ -404,12 +633,13 @@ class PromotionEligibility
         return (int) ($campaign->visible ?? 0) === 1;
     }
 
-    public function campaignDatesOk(object $campaign): bool
+    /** @param int|null $now unix-час; у кошику — {@see cartNow}, null — зараз */
+    public function campaignDatesOk(object $campaign, ?int $now = null): bool
     {
         if (empty($campaign->has_date_range)) {
             return true;
         }
-        $now = time();
+        $now ??= ($this->clock)();
         if (!empty($campaign->date_start)) {
             $startTs = strtotime((string) $campaign->date_start);
             if ($startTs !== false && $startTs > $now) {
@@ -637,7 +867,18 @@ class PromotionEligibility
             return true;
         }
 
-        return $this->getCartSubtotal($cart) >= $min;
+        return self::reachesMinOrder($this->getCartSubtotal($cart), $min);
+    }
+
+    /**
+     * Сума — у копійках: ціни зберігаються з двома знаками, а їхня сума у float — ні. Без цього сума
+     * від кошика без знижок (865.3199999999999) і після них (865.3200000000002) по-різному проходили
+     * б поріг 865.32, і контракт CartRewards розходився б із кошиком. Поріг не округлюємо: у базі
+     * він має чотири знаки.
+     */
+    private static function reachesMinOrder(float $subtotal, float $min): bool
+    {
+        return round($subtotal, 2) >= $min;
     }
 
     /**
@@ -651,14 +892,11 @@ class PromotionEligibility
             return true;
         }
 
-        $subtotal = $this->getCartBaseSubtotal($cart);
-        if ($subtotal < $min) {
+        if (!self::reachesMinOrder($this->getCartBaseSubtotal($cart), $min)) {
             return false;
         }
 
-        $afterPromoSubtotal = $this->cartSubtotalAfterOwnDiscount($campaign, $cart);
-
-        return $afterPromoSubtotal >= $min;
+        return self::reachesMinOrder($this->cartSubtotalAfterOwnDiscount($campaign, $cart), $min);
     }
 
     public function cartSubtotalAfterOwnDiscount(object $campaign, Cart $cart): float
@@ -1041,7 +1279,7 @@ class PromotionEligibility
         if (!$this->campaignVisibleOnStorefront($campaign)) {
             return false;
         }
-        if (!$this->campaignDatesOk($campaign)) {
+        if (!$this->campaignDatesOk($campaign, $this->cartNow())) {
             return false;
         }
         if (!$this->minOrderSatisfied($campaign, $cart)) {
@@ -1067,5 +1305,94 @@ class PromotionEligibility
         }
 
         return $out;
+    }
+
+    /**
+     * Оплачені позиції кампанії 3=2 — одне правило для безкоштовних позицій Promo й для
+     * CartRewards. Позиція рахується, якщо вона не подарунок, в області дії, кількість ≥ 1 і
+     * сума рядка > 0. Сума — після знижок, коли вони пораховані для теперішнього вмісту кошика
+     * (у Cart::get завжди), інакше без знижок; за ціною одиниці з неї Promo обирає найдешевшу.
+     *
+     * @param callable(Purchase): bool $inScope чи позиція в області дії кампанії
+     * @return list<object{key: string, purchase: Purchase, amount: int, unit_price: float}>
+     */
+    public function bundlePaidLines(Cart $cart, callable $inScope): array
+    {
+        $discounted = $this->discountedTotalsAreCurrent($cart);
+        $lines = [];
+        foreach ($cart->purchases as $key => $purchase) {
+            $amount = max(0, (int) $purchase->amount);
+            if ($amount < 1 || $this->lineIsBonusGift($purchase) || !$inScope($purchase)) {
+                continue;
+            }
+            $lineTotal = $discounted ? (float) $purchase->meta->total_price : $this->purchaseBaseLineTotal($purchase);
+            if ($lineTotal <= 0) {
+                continue;
+            }
+            $lines[] = (object) [
+                'key' => (string) $key,
+                'purchase' => $purchase,
+                'amount' => $amount,
+                'unit_price' => $lineTotal / $amount,
+            ];
+        }
+
+        return $lines;
+    }
+
+    /** Безкоштовних одиниць 3=2 за оплачені одиниці області дії: одна на кожні дві. */
+    public static function bundleFreeUnits(int $paidUnits): int
+    {
+        return intdiv(max(0, $paidUnits), 2);
+    }
+
+    /**
+     * Кампанії 3=2, які Promo застосує до кошика, за пріоритетом: видимі, в межах дат, з набраною
+     * мінімальною сумою. Чи є в кошику товари області дії, вирішує підрахунок одиниць.
+     *
+     * @return list<object>
+     */
+    public function bundleCampaignsForCart(Cart $cart): array
+    {
+        $campaigns = [];
+        foreach ($this->cartCampaigns() as $campaign) {
+            if (!empty($campaign->id)
+                && strtolower(trim((string) ($campaign->promo_type ?? ''))) === PromoCampaignEntity::TYPE_BUNDLE_3X2
+                && $this->campaignVisibleOnStorefront($campaign)
+                && $this->campaignDatesOk($campaign, $this->cartNow())
+                && $this->minOrderSatisfied($campaign, $cart)
+            ) {
+                $campaigns[] = $campaign;
+            }
+        }
+        usort($campaigns, [$this, 'compareCampaignsByPriority']);
+
+        return $campaigns;
+    }
+
+    /**
+     * Кампанії з $campaignIds, в області дії яких товар позиції. Залежить лише від каталогу й
+     * скопів, але кешувати між запитами не можна (див. CartRewards::productIdsRewarded). Бренд і
+     * головну категорію бере з товару позиції, коли вони там є (товар з getList), а не окремим
+     * запитом повного рядка.
+     *
+     * @param list<int> $campaignIds
+     * @return list<int>
+     */
+    public function campaignIdsCoveringPurchase(Purchase $purchase, array $campaignIds): array
+    {
+        $product = $purchase->product;
+        $withProductData = property_exists($product, 'brand_id') && property_exists($product, 'main_category_id');
+        $covering = [];
+        foreach ($campaignIds as $campaignId) {
+            $inScope = $withProductData
+                ? $this->productMatchesCampaignByProductData($campaignId, (int) $purchase->product_id, (int) $product->brand_id, (int) $product->main_category_id)
+                : $this->purchaseMatchesCampaign($purchase, $campaignId);
+            if ($inScope) {
+                $covering[] = $campaignId;
+            }
+        }
+
+        return $covering;
     }
 }

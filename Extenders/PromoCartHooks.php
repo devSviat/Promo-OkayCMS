@@ -30,9 +30,6 @@ class PromoCartHooks implements ExtensionInterface
     /** @var VariantsEntity */
     private $variantsEntity;
 
-    /** @var EntityFactory */
-    private $entityFactory;
-
     /** @var Cart */
     private $cart;
 
@@ -57,7 +54,6 @@ class PromoCartHooks implements ExtensionInterface
         FrontTranslations $frontTranslations
     ) {
         $this->productsHelper = $productsHelper;
-        $this->entityFactory = $entityFactory;
         $this->cart = $cart;
         $this->discountPipeline = $discountPipeline;
         $this->eligibility = $eligibility;
@@ -66,6 +62,14 @@ class PromoCartHooks implements ExtensionInterface
         $this->productsEntity = $entityFactory->get(ProductsEntity::class);
         $this->variantsEntity = $entityFactory->get(VariantsEntity::class);
         $this->rewardLines = $entityFactory->get(PromoRewardLineEntity::class);
+    }
+
+    /** Cart::updateTotals: перерахунок кошика бере свіжий знімок кампаній (поза Cart::get). */
+    public function beginCartRecalculation($cart)
+    {
+        $this->eligibility->beginCartRecalculation();
+
+        return $cart;
     }
 
     public function applySviatPromosToPurchases($cart)
@@ -91,12 +95,7 @@ class PromoCartHooks implements ExtensionInterface
 
         $this->eligibility->resetCache();
 
-        /** @var PromoCampaignEntity $campaignsEntity */
-        $campaignsEntity = $this->entityFactory->get(PromoCampaignEntity::class);
-        $promos = $campaignsEntity->noLimit()->find([
-            'cart_active' => 1,
-            'cart_promos' => 1,
-        ]);
+        $promos = $this->eligibility->cartCampaigns();
         if (empty($promos)) {
             return $cart;
         }
@@ -190,7 +189,7 @@ class PromoCartHooks implements ExtensionInterface
                 continue;
             }
 
-            if (!$this->eligibility->campaignDatesOk($promo)) {
+            if (!$this->eligibility->campaignDatesOk($promo, $this->eligibility->cartNow())) {
                 continue;
             }
             if (!$this->eligibility->campaignAppliesToPurchase($promo, $purchase)) {
@@ -254,9 +253,14 @@ class PromoCartHooks implements ExtensionInterface
     public function addPromoGiftPurchases($cart)
     {
         $cart = $this->resolveChainedCart($cart);
+        $this->eligibility->beginCartRecalculation();
 
+        return $this->eligibility->keepingCartCampaigns(fn(): Cart => $this->addPromoGiftPurchasesOnSnapshot($cart));
+    }
+
+    private function addPromoGiftPurchasesOnSnapshot(Cart $cart): Cart
+    {
         $newPurchases = [];
-        $campaignCache = [];
         $giftProductCache = [];
         $giftVariantCache = [];
         $giftCampaigns = null;
@@ -292,15 +296,14 @@ class PromoCartHooks implements ExtensionInterface
                     }
                     foreach ($rewardRows as $key2 => $row) {
                         $promoId = (int) $row->promo_id;
-                        $campaignCache[$promoId] ??= $this->entityFactory->get(PromoCampaignEntity::class)->get($promoId);
-                        $campaign = $campaignCache[$promoId];
+                        $campaign = $this->eligibility->cartCampaign($promoId);
                         if (empty($campaign->id) || $campaign->promo_type !== PromoCampaignEntity::TYPE_GIFT) {
                             continue;
                         }
                         if (!$this->eligibility->campaignVisibleOnStorefront($campaign)) {
                             continue;
                         }
-                        if (!$this->eligibility->campaignDatesOk($campaign)
+                        if (!$this->eligibility->campaignDatesOk($campaign, $this->eligibility->cartNow())
                             || !$this->eligibility->campaignMatchesCart($cart, $campaign)
                             || !$this->eligibility->purchaseMatchesCampaign($purchase, $promoId)
                             || (isset($sess['product_id']) && (int) $sess['product_id'] !== (int) $purchase->product_id)) {
@@ -429,13 +432,10 @@ class PromoCartHooks implements ExtensionInterface
     private function pickAutoGiftSelectionForPurchase(Purchase $purchase, Cart $cart, ?array &$giftCampaigns, array &$rewardRowsByPromo): ?array
     {
         if ($giftCampaigns === null) {
-            /** @var PromoCampaignEntity $campaignsEntity */
-            $campaignsEntity = $this->entityFactory->get(PromoCampaignEntity::class);
-            $giftCampaigns = $campaignsEntity->find([
-                'cart_active' => 1,
-                'cart_promos' => 1,
-                'promo_type' => PromoCampaignEntity::TYPE_GIFT,
-            ]);
+            $giftCampaigns = array_values(array_filter(
+                $this->eligibility->cartCampaigns(),
+                static fn(object $campaign): bool => strtolower(trim((string) ($campaign->promo_type ?? ''))) === PromoCampaignEntity::TYPE_GIFT
+            ));
 
             if (!empty($giftCampaigns)) {
                 usort($giftCampaigns, static function ($a, $b) {
@@ -457,7 +457,7 @@ class PromoCartHooks implements ExtensionInterface
             if (empty($campaign->id)) {
                 continue;
             }
-            if (!$this->eligibility->campaignDatesOk($campaign)) {
+            if (!$this->eligibility->campaignDatesOk($campaign, $this->eligibility->cartNow())) {
                 continue;
             }
             if (!$this->eligibility->purchaseMatchesCampaign($purchase, (int) $campaign->id)) {
@@ -516,71 +516,17 @@ class PromoCartHooks implements ExtensionInterface
             $cart->purchases = $basePurchases;
         }
 
-        /** @var PromoCampaignEntity $campaignsEntity */
-        $campaignsEntity = $this->entityFactory->get(PromoCampaignEntity::class);
-        $bundleCampaigns = $campaignsEntity->find([
-            'cart_active' => 1,
-            'cart_promos' => 1,
-            'promo_type' => PromoCampaignEntity::TYPE_BUNDLE_3X2,
-        ]);
-
-        if (empty($bundleCampaigns)) {
-            return false;
-        }
-
-        usort($bundleCampaigns, static function ($a, $b) {
-            $pa = (int) ($a->position ?? 0);
-            $pb = (int) ($b->position ?? 0);
-            if ($pa !== $pb) {
-                return $pa - $pb;
-            }
-
-            return (int) ($a->id ?? 0) - (int) ($b->id ?? 0);
-        });
-
         $suffix = 0;
 
-        foreach ($bundleCampaigns as $campaign) {
-            if (empty($campaign->id) || !$this->eligibility->campaignMatchesCart($cart, $campaign)) {
-                continue;
-            }
+        foreach ($this->eligibility->bundleCampaignsForCart($cart) as $campaign) {
+            $campaignId = (int) $campaign->id;
+            $eligibleRows = $this->eligibility->bundlePaidLines(
+                $cart,
+                fn(Purchase $purchase) => $this->eligibility->campaignIdsCoveringPurchase($purchase, [$campaignId]) !== []
+            );
+            $totalPaidUnits = array_sum(array_column($eligibleRows, 'amount'));
 
-            $eligibleRows = [];
-            $totalPaidUnits = 0;
-
-            foreach ($cart->purchases as $sourceKey => $purchase) {
-                if (!empty($purchase->variant->gift_product_id)) {
-                    continue;
-                }
-                if (!$this->eligibility->purchaseMatchesCampaign($purchase, (int) $campaign->id)) {
-                    continue;
-                }
-
-                $amount = max(0, (int) ($purchase->amount ?? 0));
-                if ($amount < 1) {
-                    continue;
-                }
-
-                $lineTotal = 0.0;
-                if (isset($purchase->meta) && is_object($purchase->meta) && isset($purchase->meta->total_price)) {
-                    $lineTotal = (float) $purchase->meta->total_price;
-                } elseif (isset($purchase->price)) {
-                    $lineTotal = (float) $purchase->price * $amount;
-                }
-                if ($lineTotal <= 0) {
-                    continue;
-                }
-
-                $eligibleRows[] = (object) [
-                    'key' => (string) $sourceKey,
-                    'purchase' => $purchase,
-                    'amount' => $amount,
-                    'unit_price' => $lineTotal / $amount,
-                ];
-                $totalPaidUnits += $amount;
-            }
-
-            $freeUnits = (int) floor($totalPaidUnits / 2);
+            $freeUnits = PromotionEligibility::bundleFreeUnits($totalPaidUnits);
             if ($freeUnits < 1 || $eligibleRows === []) {
                 continue;
             }

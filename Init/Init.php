@@ -199,6 +199,10 @@ class Init extends AbstractInit
 
         // Хуки кошика та знижок
         $this->registerChainExtension(
+            ['class' => Cart::class, 'method' => 'updateTotals'],
+            ['class' => PromoCartHooks::class, 'method' => 'beginCartRecalculation']
+        );
+        $this->registerChainExtension(
             ['class' => Cart::class, 'method' => 'attachDiscounts'],
             ['class' => PromoCartHooks::class, 'method' => 'attachSviatPromoPurchaseDiscounts']
         );
