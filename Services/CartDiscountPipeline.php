@@ -48,15 +48,11 @@ class CartDiscountPipeline
             return;
         }
 
+        $this->eligibility->rememberPricedCart($cart);
         $this->clearPromoPriceDisplay($cart);
         $this->eligibility->resetCache();
 
-        /** @var PromoCampaignEntity $campaigns */
-        $campaigns = $this->entityFactory->get(PromoCampaignEntity::class);
-        $promos = $campaigns->noLimit()->find([
-            'cart_active' => 1,
-            'cart_promos' => 1,
-        ]);
+        $promos = $this->eligibility->cartCampaigns();
 
         if (empty($promos)) {
             return;
@@ -166,8 +162,9 @@ class CartDiscountPipeline
             }
 
             $discount = $this->buildSviatPromoDiscount($promo, $unitPriceBefore, $unitPriceAfter, $type === PromoCampaignEntity::TYPE_QUANTITY ? $pct : null);
+            // Підсумок кошика не доповнюємо: rebuildSviatPromoTotals одразу після цього кроку
+            // збирає його заново, а ядро могло вже покласти туди stdClass, не Discount.
             $purchase->discounts[] = $discount;
-            $this->appendToCartPurchaseDiscountTotals($cart, $discount, $amount);
 
             $purchase->price = $unitPriceAfter;
             $purchase->meta->total_price = $lineAfter;
@@ -533,7 +530,7 @@ class CartDiscountPipeline
             return;
         }
 
-        $freeUnits = (int) floor($totalUnits / 2);
+        $freeUnits = PromotionEligibility::bundleFreeUnits($totalUnits);
         $needUnits = $totalUnits % 2 === 0 ? 0 : 1;
 
         foreach ($purchases as $purchase) {

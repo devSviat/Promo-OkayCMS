@@ -15,6 +15,7 @@ use Okay\Helpers\ProductsHelper;
 use Okay\Helpers\XmlFeedHelper;
 use Okay\Modules\Sviat\Promo\Requests\CampaignPayloadRequest;
 use Okay\Modules\Sviat\Promo\Helpers\CampaignRepository;
+use Okay\Modules\Sviat\Promo\Integration\CartRewards;
 use Okay\Modules\Sviat\Promo\Services\PromotionEligibility;
 use Okay\Helpers\DiscountsHelper;
 use Okay\Modules\Sviat\Promo\Services\CartDiscountPipeline;
@@ -52,6 +53,12 @@ return [
         'class'     => PromotionEligibility::class,
         'arguments' => [
             new SR(EntityFactory::class),
+        ],
+    ],
+    CartRewards::class => [
+        'class'     => CartRewards::class,
+        'arguments' => [
+            new SR(PromotionEligibility::class),
         ],
     ],
     CartDiscountPipeline::class => [

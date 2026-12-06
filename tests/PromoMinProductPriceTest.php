@@ -330,12 +330,15 @@ class PromoMinProductPriceTest extends PromoTestCase
     // ── Кошик ─────────────────────────────────────────────────────────────
 
     /** Справжній PromotionEligibility: скоп акції — товари 1–3. */
-    private function cartEligibility(): PromotionEligibility
+    /** @param list<object> $cartCampaigns активні кампанії кошика */
+    private function cartEligibility(array $cartCampaigns = []): PromotionEligibility
     {
         $products = $this->createStub(ProductsEntity::class);
         $products->method('get')->willReturnCallback(static fn(int $id): object => (object) ['id' => $id, 'main_image_id' => 11, 'brand_id' => 0]);
         $campaigns = $this->createStub(PromoCampaignEntity::class);
         $campaigns->method('findOne')->willReturn((object) ['exclude_no_image' => 0]);
+        $campaigns->method('noLimit')->willReturnSelf();
+        $campaigns->method('find')->willReturn($cartCampaigns);
         $scope = $this->createStub(PromoScopeEntity::class);
         $scope->method('noLimit')->willReturnSelf();
         $scope->method('find')->willReturn([
@@ -386,11 +389,7 @@ class PromoMinProductPriceTest extends PromoTestCase
     /** Основний шлях кошика: знижка `sviat_promo` додається в availableDiscounts лише рядку вище порогу. */
     public function testCartHookAttachesDiscountOnlyAboveThreshold(): void
     {
-        $eligibility = $this->cartEligibility();
-        $campaigns = $this->createStub(PromoCampaignEntity::class);
-        $campaigns->method('noLimit')->willReturnSelf();
-        $campaigns->method('find')->willReturn([$this->percent()]);
-        $hooks = $this->cartHooks($eligibility, $campaigns);
+        $hooks = $this->cartHooks($this->cartEligibility([$this->percent()]));
         $cart = $this->cart(1200.0, 800.0);
 
         $hooks->attachSviatPromoPurchaseDiscounts($cart);
@@ -421,10 +420,7 @@ class PromoMinProductPriceTest extends PromoTestCase
     /** Підказка «застосується при сумі від…» не обіцяє знижку товару нижче порогу. */
     public function testMinOrderNoticeSkipsLinesBelowThreshold(): void
     {
-        $campaigns = $this->createStub(PromoCampaignEntity::class);
-        $campaigns->method('noLimit')->willReturnSelf();
-        $campaigns->method('find')->willReturn([$this->percent(['min_order_amount' => 5000])]);
-        $hooks = $this->cartHooks($this->cartEligibility(), $campaigns);
+        $hooks = $this->cartHooks($this->cartEligibility([$this->percent(['min_order_amount' => 5000])]));
         $cart = $this->cart(1200.0, 800.0);
 
         $hooks->attachSviatPromoPurchaseDiscounts($cart);
@@ -434,7 +430,7 @@ class PromoMinProductPriceTest extends PromoTestCase
         self::assertObjectNotHasProperty('sviat_promo_min_order_notice', $cheap->meta);
     }
 
-    private function cartHooks(PromotionEligibility $eligibility, PromoCampaignEntity $campaigns): PromoCartHooks
+    private function cartHooks(PromotionEligibility $eligibility): PromoCartHooks
     {
         $pipeline = new CartDiscountPipeline(
             $this->mockEntityFactory([CurrenciesEntity::class => $this->mockCurrenciesEntity(2)]),
@@ -442,11 +438,9 @@ class PromoMinProductPriceTest extends PromoTestCase
             $this->createStub(DiscountsHelper::class)
         );
         $hooks = new \ReflectionClass(PromoCartHooks::class)->newInstanceWithoutConstructor();
-        $factory = $this->mockEntityFactory([PromoCampaignEntity::class => $campaigns]);
-        Closure::bind(function () use ($eligibility, $pipeline, $factory) {
+        Closure::bind(function () use ($eligibility, $pipeline) {
             $this->eligibility = $eligibility;
             $this->discountPipeline = $pipeline;
-            $this->entityFactory = $factory;
         }, $hooks, PromoCartHooks::class)();
 
         return $hooks;

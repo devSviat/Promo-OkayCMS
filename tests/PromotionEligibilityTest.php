@@ -66,6 +66,47 @@ class PromotionEligibilityTest extends PromoTestCase
         self::assertSame(200.0, $e->getCartSubtotal($cart));
     }
 
+    /**
+     * Cart::updateItem у тому самому запиті: кількість нова, meta->total_price — від старої.
+     * Кошик змінився — уся сума без знижок, як у першому проході нового запиту.
+     */
+    public function testGetCartSubtotalUsesCurrentAmountAfterQuantityChange(): void
+    {
+        $e = $this->makeEligibility();
+        $cart = $this->createStub(Cart::class);
+        $changed = $this->buildPurchase(['price' => 90, 'undiscounted_price' => 100, 'amount' => 1]);
+        $unchanged = $this->buildPurchase(['price' => 50, 'amount' => 2]);
+        $cart->purchases = [$changed, $unchanged];
+        $e->rememberPricedCart($cart);
+
+        self::assertSame(190.0, $e->getCartSubtotal($cart), 'контроль: кількість не мінялась');
+
+        $changed->amount = 3;
+        $changed->meta->undiscounted_total_price = 300.0;
+        self::assertSame(500.0, $e->getCartSubtotal($cart), 'кошик змінився — усі суми без знижок');
+    }
+
+    /**
+     * Мінімальна сума акцій Promo не віднімає чужої знижки позиції (рішення власника 05.12.2026):
+     * 900 + 110 з чужою −10 % проходять поріг 1000. Власна знижка Promo віднімається, як і раніше.
+     */
+    public function testMinOrderIgnoresForeignLineDiscount(): void
+    {
+        $e = $this->makeEligibility();
+        $cart = $this->createStub(Cart::class);
+        $foreign = $this->buildPurchase(['product_id' => 2, 'variant_id' => 2, 'price' => 99, 'undiscounted_price' => 110, 'amount' => 1]);
+        $foreign->discounts = [$this->buildDiscount('other_module', 110, 99)];
+        $cart->purchases = [$this->buildPurchase(['price' => 900, 'undiscounted_price' => 900]), $foreign];
+        $e->rememberPricedCart($cart);
+
+        self::assertSame(1010.0, $e->getCartSubtotal($cart));
+        self::assertTrue($e->minOrderSatisfied($this->buildPromo(['min_order_amount' => 1000]), $cart));
+
+        $foreign->discounts = [$this->buildDiscount('sviat_promo', 110, 99)];
+        self::assertSame(999.0, $e->getCartSubtotal($cart), 'контроль: власна знижка Promo віднімається');
+        self::assertFalse($e->minOrderSatisfied($this->buildPromo(['min_order_amount' => 1000]), $cart));
+    }
+
     public function testMinOrderSatisfiedTrueWhenNoThreshold(): void
     {
         $e = $this->makeEligibility();
