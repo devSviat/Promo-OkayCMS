@@ -55,6 +55,7 @@
 - PHP 8.5+
 - OkayCMS 4.5.3 (чиста або [форк](https://github.com/devSviat/OkayCMS-Fork))
 - Перевірено на PHP 8.5 — на чистій OkayCMS 4.5.3 і на форку
+- На PHP 8.6 CI перевіряє синтаксис і проганяє тести модуля на форку.
 - (Опційно) `Sviat/MerchantApi` 2.0+, `OkayCMS/GoogleMerchant` або `OkayCMS/Feeds`, якщо акції мають іти в Google чи інші фіди
 
 ## Встановлення
