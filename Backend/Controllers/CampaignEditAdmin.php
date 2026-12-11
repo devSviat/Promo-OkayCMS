@@ -368,7 +368,7 @@ class CampaignEditAdmin extends IndexAdmin
 
         $selectedFeatureIds = [];
         foreach (['include', 'exclude'] as $mode) {
-            foreach (array_keys((array) ($objects_array[$mode]['feature_value'] ?? [])) as $featureId) {
+            foreach (array_keys((array) $objects_array[$mode]['feature_value']) as $featureId) {
                 $featureId = (int) $featureId;
                 if ($featureId > 0) {
                     $selectedFeatureIds[$featureId] = $featureId;
